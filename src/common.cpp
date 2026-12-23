@@ -3,10 +3,10 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -52,12 +52,13 @@ std::string TrimAscii(std::string_view s) {
 }
 
 bool ParseUint(const std::string& s, unsigned long& out) {
-    if (s.empty()) {
+    if (s.empty() || s[0] < '0' || s[0] > '9') {
         return false;
     }
+    errno = 0;
     char* end = nullptr;
-    const unsigned long val = std::strtoul(s.c_str(), &end, 0);
-    if (!end || *end != '\0') {
+    const unsigned long val = std::strtoul(s.c_str(), &end, 10);
+    if (errno != 0 || !end || *end != '\0') {
         return false;
     }
     out = val;
@@ -228,7 +229,7 @@ void MruStore::SetMaxEntries(std::size_t max_entries) {
     }
 }
 
-void MruStore::SetExcludedPrefixes(std::vector<std::wstring> prefixes) {
+void MruStore::SetExcludedPrefixes(const std::vector<std::wstring>& prefixes) {
     excluded_folded_.clear();
     for (const auto& raw : prefixes) {
         const std::wstring norm = NormalizeFolderPath(raw);
@@ -306,6 +307,13 @@ std::string MruStore::SerializeTsv() const {
 }
 
 bool MruStore::DeserializeTsv(std::string_view utf8_content) {
+    if (utf8_content.size() >= 3 &&
+        static_cast<unsigned char>(utf8_content[0]) == 0xEF &&
+        static_cast<unsigned char>(utf8_content[1]) == 0xBB &&
+        static_cast<unsigned char>(utf8_content[2]) == 0xBF) {
+        utf8_content.remove_prefix(3);
+    }
+
     std::vector<MruEntry> loaded;
     std::unordered_set<std::wstring> seen;
 
@@ -416,7 +424,17 @@ AppConfig LoadOrCreateConfig() {
     std::ifstream f(cfg.config_file, std::ios::binary);
     if (f) {
         std::string line;
+        bool first_line = true;
         while (std::getline(f, line)) {
+            if (first_line) {
+                first_line = false;
+                if (line.size() >= 3 &&
+                    static_cast<unsigned char>(line[0]) == 0xEF &&
+                    static_cast<unsigned char>(line[1]) == 0xBB &&
+                    static_cast<unsigned char>(line[2]) == 0xBF) {
+                    line.erase(0, 3);
+                }
+            }
             const std::string trimmed = TrimAscii(line);
             if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';') {
                 continue;
@@ -456,14 +474,61 @@ bool DirectoryExists(std::wstring_view path) {
     return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
 }
 
-bool LoadHistoryFile(std::wstring_view file_path, MruStore& store) {
-    std::ifstream f(std::wstring(file_path), std::ios::binary);
-    if (!f) {
+bool DirectoryExistsFast(std::wstring_view path) {
+    if (path.empty()) {
         return false;
     }
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    return store.DeserializeTsv(ss.str());
+    if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\') {
+        return true;
+    }
+    if (path.size() >= 3 && path[1] == L':' && path[2] == L'\\') {
+        const wchar_t root[4] = {path[0], L':', L'\\', L'\0'};
+        if (GetDriveTypeW(root) == DRIVE_REMOTE) {
+            return true;
+        }
+    }
+    return DirectoryExists(path);
+}
+
+bool LoadHistoryFile(std::wstring_view file_path, MruStore& store) {
+    const std::wstring path(file_path);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    constexpr std::size_t kMaxHistoryBytes = 4ULL * 1024 * 1024;
+    std::string content;
+    LARGE_INTEGER file_size{};
+    if (GetFileSizeEx(h, &file_size) && file_size.QuadPart > 0 &&
+        static_cast<std::uint64_t>(file_size.QuadPart) <= kMaxHistoryBytes) {
+        content.reserve(static_cast<std::size_t>(file_size.QuadPart));
+    }
+
+    char buf[4096];
+    DWORD bytes_read = 0;
+    bool read_ok = true;
+    for (;;) {
+        if (!ReadFile(h, buf, sizeof(buf), &bytes_read, nullptr)) {
+            read_ok = false;
+            break;
+        }
+        if (bytes_read == 0) {
+            break;
+        }
+        content.append(buf, bytes_read);
+        if (content.size() > kMaxHistoryBytes) {
+            read_ok = false;
+            break;
+        }
+    }
+    CloseHandle(h);
+    if (!read_ok) {
+        return false;
+    }
+    return store.DeserializeTsv(content);
 }
 
 bool SaveHistoryFile(std::wstring_view file_path, const MruStore& store) {
@@ -477,55 +542,76 @@ bool SaveHistoryFile(std::wstring_view file_path, const MruStore& store) {
     }
 
     const std::wstring tmp = target + L".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) {
-            return false;
-        }
-        const std::string data = store.SerializeTsv();
-        f.write(data.data(), static_cast<std::streamsize>(data.size()));
-        if (!f.good()) {
-            return false;
-        }
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_DELETE,
+                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
     }
 
-    if (prev_mtime.QuadPart != 0) {
-        WIN32_FILE_ATTRIBUTE_DATA new_fad{};
-        if (GetFileAttributesExW(tmp.c_str(), GetFileExInfoStandard, &new_fad)) {
+    const std::string data = store.SerializeTsv();
+    const char* ptr = data.data();
+    std::size_t remaining = data.size();
+    bool write_ok = true;
+    while (remaining > 0) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(remaining, 65536));
+        DWORD written = 0;
+        if (!WriteFile(h, ptr, chunk, &written, nullptr) || written == 0) {
+            write_ok = false;
+            break;
+        }
+        ptr += written;
+        remaining -= written;
+    }
+
+    if (write_ok && prev_mtime.QuadPart != 0) {
+        FILETIME new_ft{};
+        if (GetFileTime(h, nullptr, nullptr, &new_ft)) {
             ULARGE_INTEGER new_mtime{};
-            new_mtime.LowPart = new_fad.ftLastWriteTime.dwLowDateTime;
-            new_mtime.HighPart = new_fad.ftLastWriteTime.dwHighDateTime;
+            new_mtime.LowPart = new_ft.dwLowDateTime;
+            new_mtime.HighPart = new_ft.dwHighDateTime;
             if (new_mtime.QuadPart <= prev_mtime.QuadPart) {
                 new_mtime.QuadPart = prev_mtime.QuadPart + 10000ULL;
-                HANDLE h = CreateFileW(tmp.c_str(), FILE_WRITE_ATTRIBUTES,
-                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (h != INVALID_HANDLE_VALUE) {
-                    FILETIME ft{};
-                    ft.dwLowDateTime = new_mtime.LowPart;
-                    ft.dwHighDateTime = new_mtime.HighPart;
-                    SetFileTime(h, nullptr, nullptr, &ft);
-                    CloseHandle(h);
-                }
+                new_ft.dwLowDateTime = new_mtime.LowPart;
+                new_ft.dwHighDateTime = new_mtime.HighPart;
+                SetFileTime(h, nullptr, nullptr, &new_ft);
             }
         }
     }
 
-    return MoveFileExW(tmp.c_str(), target.c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
-}
+    CloseHandle(h);
+    if (!write_ok) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
 
-std::vector<MruEntry> ReadHistoryReadOnly(std::size_t max_entries) {
-    MruStore store(max_entries);
-    LoadHistoryFile(GetHistoryFilePath(), store);
-    // Check local directories quickly; skip synchronous network probes on UNC shares.
-    store.Prune([](const std::wstring& p) {
-        if (p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\') {
+    constexpr DWORD kRetryDelaysMs[] = {5, 10, 20};
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (MoveFileExW(tmp.c_str(), target.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
             return true;
         }
-        return DirectoryExists(p);
-    });
-    return store.Entries();
+        const DWORD err = GetLastError();
+        if ((err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) || attempt == 3) {
+            break;
+        }
+        Sleep(kRetryDelaysMs[attempt]);
+    }
+
+    DeleteFileW(tmp.c_str());
+    return false;
+}
+
+bool ReadHistoryReadOnly(std::wstring_view file_path,
+                         std::vector<MruEntry>& out_entries,
+                         std::size_t max_entries) {
+    MruStore store(max_entries);
+    if (!LoadHistoryFile(file_path, store)) {
+        return false;
+    }
+    store.Prune([](const std::wstring& p) { return DirectoryExistsFast(p); });
+    out_entries = store.Entries();
+    return true;
 }
 
 PITEMID_CHILD CreateChildPidl(std::wstring_view normalized_path) {
@@ -605,16 +691,32 @@ void NotifyShellNamespaceDiff(const std::vector<std::wstring>& prev_paths,
         return;
     }
 
+    auto folded_leaf = [](const std::wstring& p) -> std::wstring {
+        if (p.size() == 3 && p[1] == L':' && p[2] == L'\\') {
+            return FoldPathForCompare(p);
+        }
+        const std::size_t slash = p.rfind(L'\\');
+        return FoldPathForCompare((slash != std::wstring::npos && slash + 1 < p.size())
+                                      ? std::wstring_view(p).substr(slash + 1)
+                                      : std::wstring_view(p));
+    };
+
     std::unordered_map<std::wstring, std::size_t> prev_rank;
+    std::unordered_map<std::wstring, std::size_t> prev_leaf_counts;
     prev_rank.reserve(prev_paths.size());
+    prev_leaf_counts.reserve(prev_paths.size());
     for (std::size_t i = 0; i < prev_paths.size(); ++i) {
         prev_rank.emplace(FoldPathForCompare(prev_paths[i]), i);
+        ++prev_leaf_counts[folded_leaf(prev_paths[i])];
     }
 
     std::unordered_set<std::wstring> new_keys;
+    std::unordered_map<std::wstring, std::size_t> new_leaf_counts;
     new_keys.reserve(new_paths.size());
+    new_leaf_counts.reserve(new_paths.size());
     for (const auto& p : new_paths) {
         new_keys.insert(FoldPathForCompare(p));
+        ++new_leaf_counts[folded_leaf(p)];
     }
 
     auto notify_child = [&](LONG event_id, UINT flags, const std::wstring& path) {
@@ -647,6 +749,13 @@ void NotifyShellNamespaceDiff(const std::vector<std::wstring>& prev_paths,
             // Promoted upward: flush removal before re-insert so Explorer doesn't coalesce RMDIR+MKDIR.
             notify_child(SHCNE_RMDIR, SHCNF_FLUSH, p);
             notify_child(SHCNE_MKDIR, SHCNF_FLUSHNOWAIT, p);
+        } else {
+            const std::wstring leaf = folded_leaf(p);
+            const std::size_t pc = prev_leaf_counts[leaf];
+            const std::size_t nc = new_leaf_counts[leaf];
+            if (pc != nc && (pc > 1 || nc > 1)) {
+                notify_child(SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, p);
+            }
         }
     }
 }

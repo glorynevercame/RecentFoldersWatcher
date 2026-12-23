@@ -10,3 +10,7 @@ build/
 *.old
 *.tmp
 .vs/
+.cache/
+.agents/
+compile_commands.json
+__pycache__/

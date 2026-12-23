@@ -41,11 +41,52 @@ std::wstring GetFriendlyFolderName(const std::wstring& full_path) {
         return full_path;
     }
 
+    if (full_path.size() >= 2 && full_path[0] == L'\\' && full_path[1] == L'\\') {
+        const std::size_t server_end = full_path.find(L'\\', 2);
+        if (server_end != std::wstring::npos && server_end + 1 < full_path.size() &&
+            full_path.find(L'\\', server_end + 1) == std::wstring::npos) {
+            return full_path.substr(server_end + 1) + L" (" + full_path.substr(0, server_end) + L")";
+        }
+    }
+
     const std::size_t slash = full_path.rfind(L'\\');
     if (slash != std::wstring::npos && slash + 1 < full_path.size()) {
         return full_path.substr(slash + 1);
     }
     return full_path;
+}
+
+std::wstring GetParentDir(const std::wstring& full_path) {
+    if (full_path.size() == 3 && full_path[1] == L':' && full_path[2] == L'\\') {
+        return {};
+    }
+    if (full_path.size() >= 2 && full_path[0] == L'\\' && full_path[1] == L'\\') {
+        const std::size_t server_end = full_path.find(L'\\', 2);
+        if (server_end == std::wstring::npos ||
+            full_path.find(L'\\', server_end + 1) == std::wstring::npos) {
+            return {};
+        }
+    }
+    const std::size_t slash = full_path.rfind(L'\\');
+    if (slash == std::wstring::npos) {
+        return {};
+    }
+    if (slash == 2 && full_path[1] == L':') {
+        return full_path.substr(0, 3);
+    }
+    return full_path.substr(0, slash);
+}
+
+std::wstring GetParentLeaf(const std::wstring& parent_dir) {
+    if (parent_dir.empty() ||
+        (parent_dir.size() == 3 && parent_dir[1] == L':' && parent_dir[2] == L'\\')) {
+        return parent_dir;
+    }
+    const std::size_t slash = parent_dir.rfind(L'\\');
+    if (slash != std::wstring::npos && slash + 1 < parent_dir.size()) {
+        return parent_dir.substr(slash + 1);
+    }
+    return parent_dir;
 }
 
 FILETIME UnixMsToFileTime(std::uint64_t unix_ms) {
@@ -169,6 +210,68 @@ private:
     std::size_t index_ = 0;
 };
 
+class RecentFolderQueryInfo final : public IQueryInfo {
+public:
+    explicit RecentFolderQueryInfo(std::wstring tip) : tip_(std::move(tip)) { ++g_dll_ref_count; }
+
+    ~RecentFolderQueryInfo() { --g_dll_ref_count; }
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) {
+            return E_POINTER;
+        }
+        *ppv = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IQueryInfo)) {
+            *ppv = static_cast<IQueryInfo*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    IFACEMETHODIMP_(ULONG) AddRef() override { return ++ref_count_; }
+
+    IFACEMETHODIMP_(ULONG) Release() override {
+        const ULONG rc = --ref_count_;
+        if (rc == 0) {
+            delete this;
+        }
+        return rc;
+    }
+
+    IFACEMETHODIMP GetInfoTip(DWORD, PWSTR* ppwszTip) override {
+        try {
+            if (!ppwszTip) {
+                return E_POINTER;
+            }
+            *ppwszTip = nullptr;
+            const std::size_t bytes = (tip_.size() + 1) * sizeof(wchar_t);
+            auto* dup = static_cast<wchar_t*>(CoTaskMemAlloc(bytes));
+            if (!dup) {
+                return E_OUTOFMEMORY;
+            }
+            std::memcpy(dup, tip_.data(), tip_.size() * sizeof(wchar_t));
+            dup[tip_.size()] = L'\0';
+            *ppwszTip = dup;
+            return S_OK;
+        } catch (...) {
+            return E_FAIL;
+        }
+    }
+
+    IFACEMETHODIMP GetInfoFlags(DWORD* pdwFlags) override {
+        if (!pdwFlags) {
+            return E_POINTER;
+        }
+        *pdwFlags = 0;
+        return S_OK;
+    }
+
+private:
+    std::atomic<ULONG> ref_count_{1};
+    std::wstring tip_;
+};
+
 }  // namespace
 
 RecentFoldersShellFolder::RecentFoldersShellFolder() {
@@ -187,12 +290,15 @@ void RecentFoldersShellFolder::RefreshCacheLocked() const {
     const std::wstring history_path = GetHistoryFilePath();
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     if (!GetFileAttributesExW(history_path.c_str(), GetFileExInfoStandard, &fad)) {
-        if (cache_loaded_) {
-            cached_entries_.clear();
-            cached_meta_.clear();
-            cached_mtime_ = {};
-            cached_size_low_ = 0;
-            cache_loaded_ = false;
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            if (cache_loaded_) {
+                cached_entries_.clear();
+                cached_meta_.clear();
+                cached_mtime_ = {};
+                cached_size_low_ = 0;
+                cache_loaded_ = false;
+            }
         }
         return;
     }
@@ -204,13 +310,59 @@ void RecentFoldersShellFolder::RefreshCacheLocked() const {
         return;
     }
 
-    cached_entries_ = ReadHistoryReadOnly();
+    std::vector<MruEntry> fresh_entries;
+    if (!ReadHistoryReadOnly(history_path, fresh_entries)) {
+        return;
+    }
+
+    cached_entries_ = std::move(fresh_entries);
     cached_meta_.clear();
     cached_meta_.reserve(cached_entries_.size());
+
+    std::vector<std::wstring> base_names;
+    std::vector<std::wstring> folded_bases;
+    base_names.reserve(cached_entries_.size());
+    folded_bases.reserve(cached_entries_.size());
+    std::unordered_map<std::wstring, std::size_t> leaf_counts;
+    leaf_counts.reserve(cached_entries_.size());
+
+    for (const auto& entry : cached_entries_) {
+        std::wstring base = GetFriendlyFolderName(entry.path);
+        std::wstring folded_base = FoldPathForCompare(base);
+        ++leaf_counts[folded_base];
+        base_names.push_back(std::move(base));
+        folded_bases.push_back(std::move(folded_base));
+    }
+
+    std::unordered_map<std::wstring, std::size_t> parent_pair_counts;
     for (std::size_t i = 0; i < cached_entries_.size(); ++i) {
+        if (leaf_counts[folded_bases[i]] > 1) {
+            const std::wstring parent_leaf = GetParentLeaf(GetParentDir(cached_entries_[i].path));
+            if (!parent_leaf.empty()) {
+                ++parent_pair_counts[folded_bases[i] + L"|" + FoldPathForCompare(parent_leaf)];
+            }
+        }
+    }
+
+    for (std::size_t i = 0; i < cached_entries_.size(); ++i) {
+        std::wstring display = base_names[i];
+        if (leaf_counts[folded_bases[i]] > 1) {
+            const std::wstring parent_dir = GetParentDir(cached_entries_[i].path);
+            if (!parent_dir.empty()) {
+                const std::wstring parent_leaf = GetParentLeaf(parent_dir);
+                const std::wstring pair_key =
+                    folded_bases[i] + L"|" + FoldPathForCompare(parent_leaf);
+                const std::wstring& disambig =
+                    (parent_pair_counts[pair_key] <= 1) ? parent_leaf : parent_dir;
+                display.append(L" (");
+                display.append(disambig);
+                display.push_back(L')');
+            }
+        }
         cached_meta_.emplace(FoldPathForCompare(cached_entries_[i].path),
                              EntryMeta{static_cast<std::uint32_t>(i),
-                                       cached_entries_[i].last_used_unix_ms});
+                                       cached_entries_[i].last_used_unix_ms,
+                                       std::move(display)});
     }
     cached_mtime_ = fad.ftLastWriteTime;
     cached_size_low_ = fad.nFileSizeLow;
@@ -224,6 +376,19 @@ RecentFoldersShellFolder::EntryMeta RecentFoldersShellFolder::LookupMetaLocked(
         return it->second;
     }
     return EntryMeta{};
+}
+
+std::wstring RecentFoldersShellFolder::ResolveDisplayName(const std::wstring& path) const {
+    const std::wstring key = FoldPathForCompare(path);
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        RefreshCacheLocked();
+        const auto it = cached_meta_.find(key);
+        if (it != cached_meta_.end() && !it->second.display_name.empty()) {
+            return it->second.display_name;
+        }
+    }
+    return GetFriendlyFolderName(path);
 }
 
 IFACEMETHODIMP RecentFoldersShellFolder::QueryInterface(REFIID riid, void** ppv) {
@@ -279,7 +444,11 @@ IFACEMETHODIMP RecentFoldersShellFolder::ParseDisplayName(HWND,
             std::lock_guard<std::mutex> lock(cache_mutex_);
             RefreshCacheLocked();
             for (const auto& entry : cached_entries_) {
-                if (FoldPathForCompare(entry.path) == folded_query ||
+                const std::wstring folded_path = FoldPathForCompare(entry.path);
+                const auto meta_it = cached_meta_.find(folded_path);
+                if (folded_path == folded_query ||
+                    (meta_it != cached_meta_.end() &&
+                     FoldPathForCompare(meta_it->second.display_name) == folded_query) ||
                     FoldPathForCompare(GetFriendlyFolderName(entry.path)) == folded_query) {
                     matched_path = entry.path;
                     break;
@@ -405,44 +574,77 @@ IFACEMETHODIMP RecentFoldersShellFolder::CompareIDs(LPARAM lParam,
         const std::wstring key1 = FoldPathForCompare(path1);
         const std::wstring key2 = FoldPathForCompare(path2);
 
+        int cmp = 0;
         if ((lParam & SHCIDS_CANONICALONLY) != 0) {
-            const int cmp = key1.compare(key2);
-            const SHORT res = (cmp < 0) ? -1 : ((cmp > 0) ? 1 : 0);
+            cmp = key1.compare(key2);
+        } else {
+            EntryMeta m1;
+            EntryMeta m2;
+            {
+                std::lock_guard<std::mutex> lock(cache_mutex_);
+                RefreshCacheLocked();
+                m1 = LookupMetaLocked(key1);
+                m2 = LookupMetaLocked(key2);
+            }
+
+            const USHORT col = static_cast<USHORT>(lParam & SHCIDS_COLUMNMASK);
+            if (col == 0) {
+                if (m1.rank < m2.rank) {
+                    cmp = -1;
+                } else if (m1.rank > m2.rank) {
+                    cmp = 1;
+                } else {
+                    cmp = key1.compare(key2);
+                }
+            } else if (col == 2) {
+                if (m1.timestamp_unix_ms > m2.timestamp_unix_ms) {
+                    cmp = -1;
+                } else if (m1.timestamp_unix_ms < m2.timestamp_unix_ms) {
+                    cmp = 1;
+                } else {
+                    cmp = key1.compare(key2);
+                }
+            } else {
+                cmp = key1.compare(key2);
+            }
+        }
+
+        if (cmp != 0) {
+            const SHORT res = static_cast<SHORT>((cmp < 0) ? -1 : 1);
             return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(res));
         }
 
-        EntryMeta m1;
-        EntryMeta m2;
-        {
-            std::lock_guard<std::mutex> lock(cache_mutex_);
-            RefreshCacheLocked();
-            m1 = LookupMetaLocked(key1);
-            m2 = LookupMetaLocked(key2);
+        // First SHITEMID matches; compare remaining relative PIDL levels per IShellFolder contract.
+        PCUIDLIST_RELATIVE next1 = ILNext(pidl1);
+        PCUIDLIST_RELATIVE next2 = ILNext(pidl2);
+        const bool empty1 = (!next1 || ILIsEmpty(next1));
+        const bool empty2 = (!next2 || ILIsEmpty(next2));
+        if (empty1 && empty2) {
+            return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 0);
+        }
+        if (empty1 != empty2) {
+            const SHORT res = static_cast<SHORT>(empty1 ? -1 : 1);
+            return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(res));
         }
 
-        const USHORT col = static_cast<USHORT>(lParam & SHCIDS_COLUMNMASK);
-        int cmp = 0;
-        if (col == 0) {
-            if (m1.rank < m2.rank) {
-                cmp = -1;
-            } else if (m1.rank > m2.rank) {
-                cmp = 1;
-            } else {
-                cmp = key1.compare(key2);
+        ScopedCoTaskMem<ITEMIDLIST_ABSOLUTE> target_pidl;
+        if (SUCCEEDED(SHParseDisplayName(path1.c_str(), nullptr, target_pidl.Put(), 0, nullptr)) &&
+            target_pidl) {
+            ComPtr<IShellFolder> target_sf;
+            if (SUCCEEDED(SHBindToObject(nullptr, target_pidl.Get(), nullptr,
+                                         IID_IShellFolder, target_sf.PutVoid())) &&
+                target_sf) {
+                const LPARAM tail_lparam = static_cast<LPARAM>(
+                    static_cast<ULONG_PTR>(lParam) & ~static_cast<ULONG_PTR>(SHCIDS_COLUMNMASK));
+                return target_sf->CompareIDs(tail_lparam, next1, next2);
             }
-        } else if (col == 2) {
-            if (m1.timestamp_unix_ms > m2.timestamp_unix_ms) {
-                cmp = -1;
-            } else if (m1.timestamp_unix_ms < m2.timestamp_unix_ms) {
-                cmp = 1;
-            } else {
-                cmp = key1.compare(key2);
-            }
-        } else {
-            cmp = key1.compare(key2);
         }
 
-        const SHORT res = (cmp < 0) ? -1 : ((cmp > 0) ? 1 : 0);
+        const UINT sz1 = ILGetSize(next1);
+        const UINT sz2 = ILGetSize(next2);
+        const int mem = std::memcmp(next1, next2, std::min(sz1, sz2));
+        const int raw_cmp = (mem != 0) ? mem : ((sz1 < sz2) ? -1 : ((sz1 > sz2) ? 1 : 0));
+        const SHORT res = static_cast<SHORT>((raw_cmp < 0) ? -1 : ((raw_cmp > 0) ? 1 : 0));
         return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(res));
     } catch (...) {
         return E_FAIL;
@@ -518,6 +720,15 @@ IFACEMETHODIMP RecentFoldersShellFolder::GetUIObjectOf(HWND hwndOwner,
             return E_INVALIDARG;
         }
 
+        if (IsEqualIID(riid, IID_IQueryInfo)) {
+            auto* info = new (std::nothrow) RecentFolderQueryInfo(std::move(path));
+            if (!info) {
+                return E_OUTOFMEMORY;
+            }
+            *ppv = static_cast<IQueryInfo*>(info);
+            return S_OK;
+        }
+
         ScopedCoTaskMem<ITEMIDLIST_ABSOLUTE> target_pidl;
         const HRESULT hr_parse =
             SHParseDisplayName(path.c_str(), nullptr, target_pidl.Put(), 0, nullptr);
@@ -525,7 +736,7 @@ IFACEMETHODIMP RecentFoldersShellFolder::GetUIObjectOf(HWND hwndOwner,
             return hr_parse;
         }
 
-        if (IsEqualIID(riid, IID_IShellLinkW) || IsEqualIID(riid, IID_IShellLink)) {
+        if (IsEqualIID(riid, IID_IShellLinkW)) {
             ComPtr<IShellLinkW> link;
             const HRESULT hr_link = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
                                                      IID_IShellLinkW, link.PutVoid());
@@ -573,7 +784,7 @@ IFACEMETHODIMP RecentFoldersShellFolder::GetDisplayNameOf(PCUITEMID_CHILD pidl,
             return SetStrRetW(pName, path);
         }
 
-        return SetStrRetW(pName, GetFriendlyFolderName(path));
+        return SetStrRetW(pName, ResolveDisplayName(path));
     } catch (...) {
         return E_FAIL;
     }
@@ -643,7 +854,7 @@ IFACEMETHODIMP RecentFoldersShellFolder::GetDetailsEx(PCUITEMID_CHILD pidl,
         }
 
         if (IsEqualPropertyKey(*pscid, PKEY_ItemNameDisplay)) {
-            const std::wstring name = GetFriendlyFolderName(path);
+            const std::wstring name = ResolveDisplayName(path);
             pv->vt = VT_BSTR;
             pv->bstrVal = SysAllocString(name.c_str());
             return pv->bstrVal ? S_OK : E_OUTOFMEMORY;
@@ -716,7 +927,7 @@ IFACEMETHODIMP RecentFoldersShellFolder::GetDetailsOf(PCUITEMID_CHILD pidl,
 
         switch (iColumn) {
             case 0:
-                return SetStrRetW(&psd->str, GetFriendlyFolderName(path));
+                return SetStrRetW(&psd->str, ResolveDisplayName(path));
             case 1:
                 return SetStrRetW(&psd->str, path);
             case 2: {

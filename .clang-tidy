@@ -1,0 +1,16 @@
+Checks: >
+  -*,
+  bugprone-*,
+  clang-analyzer-*,
+  performance-*,
+  misc-*,
+  modernize-use-override,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-signed-bitwise,
+  -bugprone-suspicious-stringview-data-usage,
+  -misc-const-correctness,
+  -misc-include-cleaner,
+  -misc-misplaced-const,
+  -misc-use-internal-linkage,
+  -performance-no-int-to-ptr
+HeaderFilterRegex: '.*RecentFoldersWatcher[/\\]src[/\\].*'

@@ -14,7 +14,6 @@ Unlike Windows's built-in **Frequent folders** (which uses frequency scoring and
 - **Lightweight background watcher (`RecentFoldersWatcher.exe`):**
   - Tracks Explorer window navigation and focus changes out-of-process via `IShellWindows` and `SetWinEventHook` (~4–5 MB Private RAM, zero injection into `explorer.exe`).
   - Emits granular Shell notifications (`SHCNE_RMDIR` / `SHCNE_MKDIR`) only for changed entries.
-  - Preserves Navigation Pane scroll position when clicking folders inside `Recent Folders` even when their target drive branch under **This PC** is expanded.
   - Persists MRU history to `%LOCALAPPDATA%\RecentFoldersWatcher\history.tsv` (UTF-8).
   - Minimal system tray menu: **Start with Windows**, **Open config.ini**, **Clear History**, and **Exit**.
 
@@ -33,9 +32,12 @@ Unlike Windows's built-in **Frequent folders** (which uses frequency scoring and
    ```bat
    install_shellext.bat
    ```
-   Copies `RecentFoldersShellExt.dll` to `%LOCALAPPDATA%\RecentFoldersWatcher\` and registers it with `regsvr32 /s` (registers in `HKCU`, and also `HKLM` when elevated for high-integrity Explorer sessions). Open a new File Explorer window (or restart `explorer.exe`) to see **Recent Folders**.
+   Copies `RecentFoldersShellExt.dll` (and `RecentFoldersWatcher.exe` when present) and registers via `regsvr32 /s`:
+   - Standard user: installs to `%LOCALAPPDATA%\RecentFoldersWatcher\` (registers per-user in `HKCU`).
+   - Elevated / built-in `Administrator`: installs to `%ProgramFiles%\RecentFoldersWatcher\` (registers in `HKCU` + `HKLM` so High-Integrity File Explorer loads the DLL safely).
+   Open a new File Explorer window on first install (or restart `explorer.exe` when upgrading).
 3. **Run the background watcher:**
-   Launch `build\Release\RecentFoldersWatcher.exe`, then right-click its folder icon in the System Tray to enable **Start with Windows** if desired.
+   Launch `RecentFoldersWatcher.exe` from the installed folder printed by `install_shellext.bat` (or `build\Release\RecentFoldersWatcher.exe`), then right-click its folder icon in the System Tray to enable **Start with Windows** if desired.
 
 ## Uninstall
 

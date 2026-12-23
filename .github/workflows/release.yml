@@ -32,8 +32,10 @@ jobs:
 
       - name: Validate tag
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          $tag = "${{ inputs.tag }}".Trim()
+          $tag = "$env:INPUT_TAG".Trim()
           if ([string]::IsNullOrWhiteSpace($tag) -or $tag -match '[\s~^:?*\[\]\\]') {
             Write-Error "Invalid tag name: '$tag'"
             exit 1
@@ -82,9 +84,11 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_NAME: ${{ inputs.release_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           $tag = $env:RELEASE_TAG
-          $title = "${{ inputs.release_name }}".Trim()
+          $title = "$env:INPUT_RELEASE_NAME".Trim()
           if ([string]::IsNullOrWhiteSpace($title)) {
             $title = "RecentFoldersWatcher $tag"
           }
@@ -97,7 +101,7 @@ jobs:
             "--target", $env:GITHUB_SHA,
             "--generate-notes"
           )
-          if ("${{ inputs.prerelease }}" -eq "true") {
+          if ($env:INPUT_PRERELEASE -eq "true") {
             $ghArgs += "--prerelease"
           }
 

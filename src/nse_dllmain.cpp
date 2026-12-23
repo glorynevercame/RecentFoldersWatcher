@@ -88,6 +88,29 @@ std::wstring GetDllPath() {
     }
 }
 
+bool IsInProtectedInstallDir(const std::wstring& dll_path) {
+    const std::wstring norm = NormalizeFolderPath(dll_path);
+    if (norm.empty()) {
+        return false;
+    }
+    const std::wstring folded = FoldPathForCompare(norm);
+    const KNOWNFOLDERID kProtectedRoots[] = {
+        FOLDERID_ProgramFiles,
+        FOLDERID_ProgramFilesX86,
+        FOLDERID_Windows,
+    };
+    for (const auto& id : kProtectedRoots) {
+        ScopedCoTaskMem<wchar_t> dir;
+        if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, dir.Put())) && dir) {
+            const std::wstring root_norm = NormalizeFolderPath(dir.Get());
+            if (!root_norm.empty() && IsSubpathOrEqual(folded, FoldPathForCompare(root_norm))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 LSTATUS SetRegString(HKEY root,
                      const wchar_t* subkey,
                      const wchar_t* name,
@@ -167,26 +190,33 @@ STDAPI DllRegisterServer() {
     const wchar_t* hide_classic =
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\ClassicStartMenu";
 
+    auto merge_err = [](LSTATUS cur, LSTATUS next) -> LSTATUS {
+        return (cur != ERROR_SUCCESS) ? cur : next;
+    };
+
     auto register_clsid_in_root = [&](HKEY root) -> LSTATUS {
         LSTATUS r = ERROR_SUCCESS;
-        r |= rfw::SetRegString(root, clsid_key.c_str(), nullptr, REG_SZ, rfw::kNseDisplayName);
-        r |= rfw::SetRegDword(root, clsid_key.c_str(), L"System.IsPinnedToNameSpaceTree", 1);
-        r |= rfw::SetRegDword(root, clsid_key.c_str(), L"SortOrderIndex", 0x41);
-        r |= rfw::SetRegString(root, icon_key.c_str(), nullptr, REG_EXPAND_SZ,
-                               L"%SystemRoot%\\System32\\shell32.dll,-51380");
-        r |= rfw::SetRegString(root, inproc_key.c_str(), nullptr, REG_SZ, dll_path);
-        r |= rfw::SetRegString(root, inproc_key.c_str(), L"ThreadingModel", REG_SZ, L"Apartment");
-        r |= rfw::SetRegDword(root, sf_key.c_str(), L"Attributes", 0xB080004Du);
-        r |= rfw::SetRegDword(root, sf_key.c_str(), L"FolderValueFlags", 0x28u);
+        r = merge_err(r, rfw::SetRegString(root, clsid_key.c_str(), nullptr, REG_SZ, rfw::kNseDisplayName));
+        r = merge_err(r, rfw::SetRegDword(root, clsid_key.c_str(), L"System.IsPinnedToNameSpaceTree", 1));
+        r = merge_err(r, rfw::SetRegDword(root, clsid_key.c_str(), L"SortOrderIndex", 0x41));
+        r = merge_err(r, rfw::SetRegString(root, icon_key.c_str(), nullptr, REG_EXPAND_SZ,
+                                           L"%SystemRoot%\\System32\\shell32.dll,-51380"));
+        r = merge_err(r, rfw::SetRegString(root, inproc_key.c_str(), nullptr, REG_SZ, dll_path));
+        r = merge_err(r, rfw::SetRegString(root, inproc_key.c_str(), L"ThreadingModel", REG_SZ, L"Apartment"));
+        r = merge_err(r, rfw::SetRegDword(root, sf_key.c_str(), L"Attributes", 0xB080004Du));
+        r = merge_err(r, rfw::SetRegDword(root, sf_key.c_str(), L"FolderValueFlags", 0x28u));
         return r;
     };
 
     LSTATUS st = register_clsid_in_root(HKEY_CURRENT_USER);
-    (void)register_clsid_in_root(HKEY_LOCAL_MACHINE);
+    // Only write HKLM when the DLL resides in an admin-protected system directory.
+    if (rfw::IsInProtectedInstallDir(dll_path)) {
+        (void)register_clsid_in_root(HKEY_LOCAL_MACHINE);
+    }
 
-    st |= rfw::SetRegString(HKEY_CURRENT_USER, ns_key.c_str(), nullptr, REG_SZ, rfw::kNseDisplayName);
-    st |= rfw::SetRegDword(HKEY_CURRENT_USER, hide_new, rfw::kClsidRecentFoldersNseStr, 1);
-    st |= rfw::SetRegDword(HKEY_CURRENT_USER, hide_classic, rfw::kClsidRecentFoldersNseStr, 1);
+    st = merge_err(st, rfw::SetRegString(HKEY_CURRENT_USER, ns_key.c_str(), nullptr, REG_SZ, rfw::kNseDisplayName));
+    st = merge_err(st, rfw::SetRegDword(HKEY_CURRENT_USER, hide_new, rfw::kClsidRecentFoldersNseStr, 1));
+    st = merge_err(st, rfw::SetRegDword(HKEY_CURRENT_USER, hide_classic, rfw::kClsidRecentFoldersNseStr, 1));
 
     if (st != ERROR_SUCCESS) {
         return HRESULT_FROM_WIN32(st);
@@ -207,9 +237,25 @@ STDAPI DllUnregisterServer() {
     const wchar_t* hide_classic =
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\ClassicStartMenu";
 
-    RegDeleteTreeW(HKEY_CURRENT_USER, clsid_key.c_str());
-    RegDeleteTreeW(HKEY_LOCAL_MACHINE, clsid_key.c_str());
-    RegDeleteTreeW(HKEY_CURRENT_USER, ns_key.c_str());
+    auto normalize_del = [](LSTATUS s) -> LSTATUS {
+        return (s == ERROR_FILE_NOT_FOUND || s == ERROR_PATH_NOT_FOUND) ? ERROR_SUCCESS : s;
+    };
+
+    LSTATUS st = normalize_del(RegDeleteTreeW(HKEY_CURRENT_USER, clsid_key.c_str()));
+    const LSTATUS st_ns = normalize_del(RegDeleteTreeW(HKEY_CURRENT_USER, ns_key.c_str()));
+    if (st == ERROR_SUCCESS) {
+        st = st_ns;
+    }
+
+    HKEY hlm_check = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, clsid_key.c_str(), 0, KEY_READ, &hlm_check) ==
+        ERROR_SUCCESS) {
+        RegCloseKey(hlm_check);
+        const LSTATUS st_lm = normalize_del(RegDeleteTreeW(HKEY_LOCAL_MACHINE, clsid_key.c_str()));
+        if (st == ERROR_SUCCESS) {
+            st = st_lm;
+        }
+    }
 
     auto del_val = [](const wchar_t* subkey) {
         HKEY hkey = nullptr;
@@ -222,5 +268,5 @@ STDAPI DllUnregisterServer() {
     del_val(hide_classic);
 
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-    return S_OK;
+    return (st == ERROR_SUCCESS) ? S_OK : HRESULT_FROM_WIN32(st);
 }

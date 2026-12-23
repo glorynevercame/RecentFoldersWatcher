@@ -34,19 +34,51 @@ bool ShellWatcher::IsExplorerWindow(HWND hwnd) {
     return wcscmp(cls, L"CabinetWClass") == 0 || wcscmp(cls, L"ExploreWClass") == 0;
 }
 
-std::wstring ShellWatcher::ExtractFolderPath(IWebBrowserApp* browser) {
+std::wstring ShellWatcher::ExtractFolderPath(IWebBrowserApp* browser,
+                                             HWND top_hwnd,
+                                             HWND* out_tab_hwnd) {
+    if (out_tab_hwnd) {
+        *out_tab_hwnd = top_hwnd;
+    }
     if (!browser) {
         return {};
     }
 
+    HWND tab_hwnd = top_hwnd;
     ComPtr<IServiceProvider> sp;
     if (SUCCEEDED(browser->QueryInterface(IID_IServiceProvider, sp.PutVoid())) && sp) {
         ComPtr<IShellBrowser> shell_browser;
         if (SUCCEEDED(sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser,
                                        shell_browser.PutVoid())) &&
             shell_browser) {
+            HWND sb_hwnd = nullptr;
+            if (SUCCEEDED(shell_browser->GetWindow(&sb_hwnd)) && sb_hwnd && sb_hwnd != top_hwnd) {
+                tab_hwnd = sb_hwnd;
+            }
+
             ComPtr<IShellView> shell_view;
             if (SUCCEEDED(shell_browser->QueryActiveShellView(shell_view.Put())) && shell_view) {
+                if (tab_hwnd == top_hwnd) {
+                    HWND view_hwnd = nullptr;
+                    if (SUCCEEDED(shell_view->GetWindow(&view_hwnd)) && view_hwnd) {
+                        for (HWND cur = view_hwnd; cur && cur != top_hwnd;) {
+                            HWND parent = GetParent(cur);
+                            if (parent == top_hwnd) {
+                                wchar_t cls[64]{};
+                                if (GetClassNameW(cur, cls, 64) > 0 &&
+                                    wcscmp(cls, L"ShellTabWindowClass") == 0) {
+                                    tab_hwnd = cur;
+                                }
+                                break;
+                            }
+                            cur = parent;
+                        }
+                    }
+                }
+                if (out_tab_hwnd) {
+                    *out_tab_hwnd = tab_hwnd;
+                }
+
                 ComPtr<IFolderView> folder_view;
                 if (SUCCEEDED(shell_view->QueryInterface(IID_IFolderView, folder_view.PutVoid())) &&
                     folder_view) {
@@ -66,6 +98,8 @@ std::wstring ShellWatcher::ExtractFolderPath(IWebBrowserApp* browser) {
                         }
                     }
                 }
+            } else if (out_tab_hwnd) {
+                *out_tab_hwnd = tab_hwnd;
             }
         }
     }
@@ -106,7 +140,11 @@ std::vector<std::wstring> ShellWatcher::PollVisitedFolders() {
     }
 
     const HWND fg_hwnd = GetForegroundWindow();
-    std::unordered_set<HWND> alive_windows;
+    const HWND active_fg_tab =
+        IsExplorerWindow(fg_hwnd) ? FindWindowExW(fg_hwnd, nullptr, L"ShellTabWindowClass", nullptr)
+                                  : nullptr;
+    std::unordered_set<HWND> alive_tabs;
+    HWND fg_active_tab_seen = nullptr;
     std::wstring fg_path_to_promote;
 
     for (long i = 0; i < count; ++i) {
@@ -134,39 +172,49 @@ std::vector<std::wstring> ShellWatcher::PollVisitedFolders() {
             continue;
         }
 
-        alive_windows.insert(hwnd);
-        const std::wstring current_path = ExtractFolderPath(browser.Get());
-        if (current_path.empty()) {
-            window_paths_[hwnd].clear();
+        HWND tab_hwnd = hwnd;
+        const std::wstring current_path = ExtractFolderPath(browser.Get(), hwnd, &tab_hwnd);
+        if (!alive_tabs.insert(tab_hwnd).second) {
             continue;
         }
 
-        const auto prev_it = window_paths_.find(hwnd);
+        const bool is_fg_active_tab =
+            (hwnd == fg_hwnd) && (!active_fg_tab || tab_hwnd == active_fg_tab || tab_hwnd == hwnd);
+        if (is_fg_active_tab) {
+            fg_active_tab_seen = tab_hwnd;
+        }
+
+        if (current_path.empty()) {
+            window_paths_[tab_hwnd].clear();
+            continue;
+        }
+
+        const auto prev_it = window_paths_.find(tab_hwnd);
         const bool is_new_or_changed =
             (prev_it == window_paths_.end()) ||
             (FoldPathForCompare(prev_it->second) != FoldPathForCompare(current_path));
 
         if (is_new_or_changed) {
-            window_paths_[hwnd] = current_path;
-            if (hwnd == fg_hwnd) {
+            window_paths_[tab_hwnd] = current_path;
+            if (is_fg_active_tab) {
                 fg_path_to_promote = current_path;
             } else {
                 visited.push_back(current_path);
             }
-        } else if (hwnd == fg_hwnd && last_foreground_explorer_ != fg_hwnd) {
+        } else if (is_fg_active_tab && last_foreground_tab_ != tab_hwnd) {
             fg_path_to_promote = current_path;
         }
     }
 
     for (auto it = window_paths_.begin(); it != window_paths_.end();) {
-        if (alive_windows.count(it->first) == 0) {
+        if (alive_tabs.count(it->first) == 0) {
             it = window_paths_.erase(it);
         } else {
             ++it;
         }
     }
 
-    last_foreground_explorer_ = (alive_windows.count(fg_hwnd) > 0) ? fg_hwnd : nullptr;
+    last_foreground_tab_ = fg_active_tab_seen;
 
     if (!fg_path_to_promote.empty()) {
         visited.push_back(std::move(fg_path_to_promote));

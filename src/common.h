@@ -129,7 +129,7 @@ public:
     explicit MruStore(std::size_t max_entries = 25);
 
     void SetMaxEntries(std::size_t max_entries);
-    void SetExcludedPrefixes(std::vector<std::wstring> prefixes);
+    void SetExcludedPrefixes(const std::vector<std::wstring>& prefixes);
     bool IsExcluded(std::wstring_view normalized_path) const;
 
     // Returns true if the ordered list changed (new entry, promoted, or path casing updated).
@@ -163,9 +163,12 @@ AppConfig LoadOrCreateConfig();
 bool SaveDefaultConfigIfMissing(const AppConfig& cfg);
 
 bool DirectoryExists(std::wstring_view path);
+bool DirectoryExistsFast(std::wstring_view path);
 bool LoadHistoryFile(std::wstring_view file_path, MruStore& store);
 bool SaveHistoryFile(std::wstring_view file_path, const MruStore& store);
-std::vector<MruEntry> ReadHistoryReadOnly(std::size_t max_entries = 100);
+bool ReadHistoryReadOnly(std::wstring_view file_path,
+                         std::vector<MruEntry>& out_entries,
+                         std::size_t max_entries = 100);
 
 // Stable path-only child PIDL shared between watcher notifications and the Shell Namespace Extension.
 PITEMID_CHILD CreateChildPidl(std::wstring_view normalized_path);

@@ -86,10 +86,12 @@ private:
     struct EntryMeta {
         std::uint32_t rank = UINT32_MAX;
         std::uint64_t timestamp_unix_ms = 0;
+        std::wstring display_name;
     };
 
     void RefreshCacheLocked() const;
     EntryMeta LookupMetaLocked(const std::wstring& folded_key) const;
+    std::wstring ResolveDisplayName(const std::wstring& path) const;
 
     std::atomic<ULONG> ref_count_{1};
     PIDLIST_ABSOLUTE root_pidl_ = nullptr;
