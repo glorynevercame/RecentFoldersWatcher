@@ -16,34 +16,16 @@ constexpr const wchar_t* kSingleInstanceMutex = L"Local\\RecentFoldersWatcher_Si
 constexpr const wchar_t* kRunKeyPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr const wchar_t* kRunValueName = L"RecentFoldersWatcher";
 
-constexpr UINT WM_TRAYICON = WM_APP + 1;
-constexpr UINT kTrayIconId = 1;
+constexpr UINT WM_CLEAR_HISTORY = WM_APP + 1;
 
 constexpr UINT_PTR kTimerPollId = 100;
 constexpr UINT_PTR kTimerDebounceId = 101;
 constexpr UINT kDebounceDelayMs = 70;
 
-constexpr UINT kCmdToggleAutoStart = 1001;
-constexpr UINT kCmdOpenConfig = 1002;
-constexpr UINT kCmdClearHistory = 1003;
-constexpr UINT kCmdExit = 1004;
-
 std::uint64_t NowUnixMs() {
     using namespace std::chrono;
     return static_cast<std::uint64_t>(
         duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
-}
-
-bool IsAutoStartEnabled() {
-    HKEY hkey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_READ, &hkey) != ERROR_SUCCESS) {
-        return false;
-    }
-    DWORD type = 0;
-    DWORD bytes = 0;
-    const LSTATUS st = RegQueryValueExW(hkey, kRunValueName, nullptr, &type, nullptr, &bytes);
-    RegCloseKey(hkey);
-    return st == ERROR_SUCCESS && type == REG_SZ && bytes > sizeof(wchar_t);
 }
 
 bool SetAutoStartEnabled(bool enable) {
@@ -110,9 +92,6 @@ public:
             return false;
         }
 
-        LoadTrayIcon();
-        AddTrayIcon();
-
         instance_for_hook_ = this;
         fg_hook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                                    &App::WinEventProc, 0, 0,
@@ -144,7 +123,6 @@ public:
         if (hwnd_) {
             KillTimer(hwnd_, kTimerPollId);
             KillTimer(hwnd_, kTimerDebounceId);
-            RemoveTrayIcon();
         }
 
         if (fg_hook_) {
@@ -158,11 +136,6 @@ public:
         instance_for_hook_ = nullptr;
 
         SaveHistoryFile(config_.history_file, store_);
-
-        if (tray_icon_) {
-            DestroyIcon(tray_icon_);
-            tray_icon_ = nullptr;
-        }
     }
 
 private:
@@ -206,7 +179,6 @@ private:
     LRESULT WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wm_taskbar_created_ != 0 && msg == wm_taskbar_created_) {
             watcher_.ResetCom();
-            AddTrayIcon();
             return 0;
         }
 
@@ -220,10 +192,10 @@ private:
                 }
                 return 0;
 
-            case WM_TRAYICON:
-                if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP || lp == WM_CONTEXTMENU) {
-                    ShowTrayContextMenu();
-                }
+            case WM_CLEAR_HISTORY:
+                store_.Clear();
+                SaveHistoryFile(config_.history_file, store_);
+                NotifyShellNamespaceUpdated();
                 return 0;
 
             case WM_QUERYENDSESSION:
@@ -248,37 +220,6 @@ private:
             default:
                 return DefWindowProcW(hwnd, msg, wp, lp);
         }
-    }
-
-    void LoadTrayIcon() {
-        SHSTOCKICONINFO sii{};
-        sii.cbSize = sizeof(sii);
-        if (SUCCEEDED(SHGetStockIconInfo(SIID_FOLDEROPEN, SHGSI_ICON | SHGSI_SMALLICON, &sii)) &&
-            sii.hIcon) {
-            tray_icon_ = sii.hIcon;
-        } else {
-            tray_icon_ = LoadIconW(nullptr, IDI_APPLICATION);
-        }
-    }
-
-    void AddTrayIcon() {
-        NOTIFYICONDATAW nid{};
-        nid.cbSize = sizeof(nid);
-        nid.hWnd = hwnd_;
-        nid.uID = kTrayIconId;
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAYICON;
-        nid.hIcon = tray_icon_;
-        wcscpy_s(nid.szTip, L"Recent Folders Watcher");
-        Shell_NotifyIconW(NIM_ADD, &nid);
-    }
-
-    void RemoveTrayIcon() {
-        NOTIFYICONDATAW nid{};
-        nid.cbSize = sizeof(nid);
-        nid.hWnd = hwnd_;
-        nid.uID = kTrayIconId;
-        Shell_NotifyIconW(NIM_DELETE, &nid);
     }
 
     void SweepAndNotify(bool force_notify) {
@@ -314,57 +255,8 @@ private:
         }
     }
 
-    void ShowTrayContextMenu() {
-        HMENU menu = CreatePopupMenu();
-        if (!menu) {
-            return;
-        }
-
-        const bool autostart = IsAutoStartEnabled();
-        AppendMenuW(menu, MF_STRING | (autostart ? MF_CHECKED : MF_UNCHECKED),
-                    kCmdToggleAutoStart, L"Start with Windows");
-        AppendMenuW(menu, MF_STRING, kCmdOpenConfig, L"Open config.ini");
-        AppendMenuW(menu, MF_STRING, kCmdClearHistory, L"Clear History");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kCmdExit, L"Exit");
-
-        POINT pt{};
-        GetCursorPos(&pt);
-        SetForegroundWindow(hwnd_);
-        const UINT cmd = static_cast<UINT>(
-            TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd_, nullptr));
-        PostMessageW(hwnd_, WM_NULL, 0, 0);
-        DestroyMenu(menu);
-
-        switch (cmd) {
-            case kCmdToggleAutoStart:
-                SetAutoStartEnabled(!autostart);
-                break;
-
-            case kCmdOpenConfig:
-                SaveDefaultConfigIfMissing(config_);
-                ShellExecuteW(nullptr, L"open", config_.config_file.c_str(), nullptr, nullptr,
-                              SW_SHOWNORMAL);
-                break;
-
-            case kCmdClearHistory:
-                store_.Clear();
-                SaveHistoryFile(config_.history_file, store_);
-                NotifyShellNamespaceUpdated();
-                break;
-
-            case kCmdExit:
-                DestroyWindow(hwnd_);
-                break;
-
-            default:
-                break;
-        }
-    }
-
     HINSTANCE hinstance_ = nullptr;
     HWND hwnd_ = nullptr;
-    HICON tray_icon_ = nullptr;
     UINT wm_taskbar_created_ = 0;
     bool shutdown_done_ = false;
     HWINEVENTHOOK fg_hook_ = nullptr;
@@ -381,6 +273,50 @@ App* App::instance_for_hook_ = nullptr;
 }  // namespace rfw
 
 int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE, PWSTR, int) {
+    int argc = 0;
+    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        bool handled = false;
+        int cli_rc = 0;
+        for (int i = 1; i < argc; ++i) {
+            if (_wcsicmp(argv[i], L"--exit") == 0) {
+                if (HWND existing = FindWindowW(rfw::kWindowClassName, nullptr)) {
+                    DWORD_PTR res = 0;
+                    SendMessageTimeoutW(existing, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG, 2000, &res);
+                }
+                handled = true;
+                break;
+            }
+            if (_wcsicmp(argv[i], L"--clear") == 0) {
+                if (HWND existing = FindWindowW(rfw::kWindowClassName, nullptr)) {
+                    DWORD_PTR res = 0;
+                    SendMessageTimeoutW(existing, rfw::WM_CLEAR_HISTORY, 0, 0, SMTO_ABORTIFHUNG,
+                                        2000, &res);
+                } else {
+                    rfw::ScopedComInit com;
+                    rfw::MruStore empty;
+                    rfw::SaveHistoryFile(rfw::GetHistoryFilePath(), empty);
+                    rfw::NotifyShellNamespaceUpdated();
+                }
+                handled = true;
+                break;
+            }
+            if (_wcsicmp(argv[i], L"--autostart") == 0) {
+                cli_rc = rfw::SetAutoStartEnabled(true) ? 0 : 1;
+                handled = true;
+                break;
+            }
+            if (_wcsicmp(argv[i], L"--no-autostart") == 0) {
+                cli_rc = rfw::SetAutoStartEnabled(false) ? 0 : 1;
+                handled = true;
+                break;
+            }
+        }
+        LocalFree(static_cast<HLOCAL>(argv));
+        if (handled) {
+            return cli_rc;
+        }
+    }
+
     HANDLE single_mutex = CreateMutexW(nullptr, FALSE, rfw::kSingleInstanceMutex);
     if (!single_mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
         if (single_mutex) {
