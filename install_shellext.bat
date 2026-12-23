@@ -1,13 +1,14 @@
 @echo off
 setlocal
 
-set "SRC_DLL=%~dp0build\Release\RecentFoldersShellExt.dll"
+set "SRC_DLL=%~dp0RecentFoldersShellExt.dll"
+if not exist "%SRC_DLL%" set "SRC_DLL=%~dp0build\Release\RecentFoldersShellExt.dll"
 set "DST_DIR=%LOCALAPPDATA%\RecentFoldersWatcher"
 set "DST_DLL=%DST_DIR%\RecentFoldersShellExt.dll"
 
 if not exist "%SRC_DLL%" (
-    echo [ERROR] Built DLL not found: %SRC_DLL%
-    echo Run build.bat first.
+    echo [ERROR] Built DLL not found next to script or in build\Release\RecentFoldersShellExt.dll.
+    echo Run build.bat first or extract all files from the release zip.
     exit /b 1
 )
 

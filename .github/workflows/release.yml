@@ -1,0 +1,104 @@
+name: Manual Build & Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+        type: string
+      release_name:
+        description: "Release title (leave blank to use 'RecentFoldersWatcher <tag>')"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate tag
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}".Trim()
+          if ([string]::IsNullOrWhiteSpace($tag) -or $tag -match '[\s~^:?*\[\]\\]') {
+            Write-Error "Invalid tag name: '$tag'"
+            exit 1
+          }
+          $existing = git ls-remote --tags origin "refs/tags/$tag"
+          if ($existing) {
+            Write-Error "Tag '$tag' already exists on origin."
+            exit 1
+          }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Configure CMake (x64)
+        shell: pwsh
+        run: cmake -S . -B build -A x64
+
+      - name: Build Release x64
+        shell: pwsh
+        run: cmake --build build --config Release --parallel
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          $stage = Join-Path $env:RUNNER_TEMP "rfw-stage"
+          $dist = Join-Path $env:RUNNER_TEMP "rfw-dist"
+          New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
+
+          Copy-Item "build\Release\RecentFoldersWatcher.exe" -Destination $stage
+          Copy-Item "build\Release\RecentFoldersShellExt.dll" -Destination $stage
+          Copy-Item "install_shellext.bat" -Destination $stage
+          Copy-Item "uninstall_shellext.bat" -Destination $stage
+          Copy-Item "README.md" -Destination $stage
+
+          $zipName = "RecentFoldersWatcher-$tag-win64.zip"
+          $zipPath = Join-Path $dist $zipName
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = Join-Path $dist "SHA256SUMS.txt"
+          "$hash  $zipName" | Out-File -FilePath $shaPath -Encoding ascii -NoNewline
+
+          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SHA_PATH=$shaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Create Git tag and publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $title = "${{ inputs.release_name }}".Trim()
+          if ([string]::IsNullOrWhiteSpace($title)) {
+            $title = "RecentFoldersWatcher $tag"
+          }
+
+          $ghArgs = @(
+            "release", "create", $tag,
+            $env:ZIP_PATH,
+            $env:SHA_PATH,
+            "--title", $title,
+            "--target", $env:GITHUB_SHA,
+            "--generate-notes"
+          )
+          if ("${{ inputs.prerelease }}" -eq "true") {
+            $ghArgs += "--prerelease"
+          }
+
+          gh @ghArgs
