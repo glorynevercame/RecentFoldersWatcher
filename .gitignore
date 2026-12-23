@@ -1,0 +1,12 @@
+build/
+*.user
+*.suo
+*.pdb
+*.obj
+*.exp
+*.lib
+*.dll
+*.exe
+*.old
+*.tmp
+.vs/
